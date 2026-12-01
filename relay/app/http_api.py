@@ -203,11 +203,78 @@ async def api_status(request):
         "ok": True,
         "vms": len(db.list_vms()),
         "gateways": registry.status(),
+        "ip_whitelist_enabled": db.get_whitelist_enabled(),
     })
 
 
+# --- API: IP whitelist ---
+def _client_ip(request: web.Request) -> str:
+    # Prefer X-Forwarded-For first IP when behind reverse proxy
+    fwd = request.headers.get("X-Forwarded-For", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    peer = request.transport.get_extra_info("peername") if request.transport else None
+    if isinstance(peer, (tuple, list)) and peer:
+        return str(peer[0])
+    return ""
+
+
+async def api_get_whitelist(request):
+    _require_api_key(request, request.app["config"])
+    db: Database = request.app["db"]
+    return _json({
+        "enabled": db.get_whitelist_enabled(),
+        "items": db.list_whitelist(),
+    })
+
+
+async def api_set_whitelist_enabled(request):
+    _require_api_key(request, request.app["config"])
+    db: Database = request.app["db"]
+    body = await request.json()
+    enabled = bool(body.get("enabled"))
+    return _json({"enabled": db.set_whitelist_enabled(enabled)})
+
+
+async def api_add_whitelist(request):
+    _require_api_key(request, request.app["config"])
+    db: Database = request.app["db"]
+    body = await request.json()
+    cidr = str(body.get("cidr") or "").strip()
+    description = str(body.get("description") or "")
+    try:
+        item = db.add_whitelist(cidr, description)
+    except Exception as exc:
+        raise web.HTTPBadRequest(text=str(exc))
+    return _json(item, status=201)
+
+
+async def api_delete_whitelist(request):
+    _require_api_key(request, request.app["config"])
+    db: Database = request.app["db"]
+    try:
+        item_id = int(request.match_info["item_id"])
+    except Exception:
+        raise web.HTTPBadRequest(text="invalid id")
+    ok = db.remove_whitelist(item_id)
+    if not ok:
+        raise web.HTTPNotFound(text="not found")
+    return _json({"ok": True})
+
+
+@web.middleware
+async def whitelist_middleware(request: web.Request, handler):
+    db: Database = request.app["db"]
+    if db.get_whitelist_enabled():
+        ip = _client_ip(request)
+        if not db.is_ip_whitelisted(ip):
+            # Allow nothing when whitelist is on and IP not allowed
+            return web.json_response({"error": "ip not whitelisted"}, status=403)
+    return await handler(request)
+
+
 def create_app(db: Database, registry: GatewayRegistry, config: Config) -> web.Application:
-    app = web.Application()
+    app = web.Application(middlewares=[whitelist_middleware])
     app["db"] = db
     app["registry"] = registry
     app["config"] = config
@@ -224,6 +291,10 @@ def create_app(db: Database, registry: GatewayRegistry, config: Config) -> web.A
     app.router.add_post("/api/gateways", api_create_gateway)
     app.router.add_put("/api/gateways/{name}", api_update_gateway)
     app.router.add_delete("/api/gateways/{name}", api_delete_gateway)
+    app.router.add_get("/api/whitelist", api_get_whitelist)
+    app.router.add_put("/api/whitelist/enabled", api_set_whitelist_enabled)
+    app.router.add_post("/api/whitelist", api_add_whitelist)
+    app.router.add_delete("/api/whitelist/{item_id}", api_delete_whitelist)
 
     if WEB_DIR.exists():
         app.router.add_static("/static/", WEB_DIR, show_index=False)

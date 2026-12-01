@@ -112,6 +112,41 @@
       </div>
     </section>
 
+    <section class="card mb-6">
+      <div class="px-5 py-4 border-b flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+        <div>
+          <h2 class="text-lg font-semibold">IP Whitelist</h2>
+          <p class="text-sm muted mt-1">화이트리스트가 켜져 있으면 허용된 IP/CIDR만 웹, API, SSH 접속 가능.</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <span id="wlState" class="badge badge-off"><span class="dot"></span>off</span>
+          <button id="wlToggle" class="btn btn-sm" type="button">Enable</button>
+        </div>
+      </div>
+      <div class="p-5 grid grid-cols-1 xl:grid-cols-3 gap-4">
+        <div class="xl:col-span-2 overflow-x-auto">
+          <table>
+            <thead><tr><th>ID</th><th>CIDR / IP</th><th>Description</th><th>Actions</th></tr></thead>
+            <tbody id="wlRows"><tr><td colspan="4" class="muted" style="padding:1rem .75rem;">Loading...</td></tr></tbody>
+          </table>
+        </div>
+        <form id="wlForm" class="space-y-4">
+          <div>
+            <label class="label" for="wlCidr">IP or CIDR</label>
+            <input id="wlCidr" class="input mono" placeholder="1.2.3.4 or 10.0.0.0/24" required>
+          </div>
+          <div>
+            <label class="label" for="wlDesc">Description</label>
+            <input id="wlDesc" class="input" placeholder="Optional">
+          </div>
+          <div class="flex gap-2">
+            <button type="submit" class="btn btn-primary">Add</button>
+          </div>
+          <div id="wlMsg" class="msg" aria-live="polite"></div>
+        </form>
+      </div>
+    </section>
+
     <div class="grid grid-cols-1 xl:grid-cols-3 gap-4">
       <section class="card xl:col-span-2">
         <div class="px-5 py-4 border-b">
@@ -270,15 +305,17 @@ async function api(path, opts = {}) {
 function setMsg(el, msg, cls = '') { el.textContent = msg || ''; el.className = 'msg ' + (cls || ''); }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c])); }
 
-let VMS = [], GWS = [];
+let VMS = [], GWS = [], WL = { enabled: false, items: [] };
 
 async function refresh() {
   try {
-    const [vms, gws] = await Promise.all([api('/api/vms'), api('/api/gateways')]);
+    const [vms, gws, wl] = await Promise.all([api('/api/vms'), api('/api/gateways'), api('/api/whitelist')]);
     VMS = vms.items || [];
     GWS = gws.items || [];
+    WL = wl || { enabled: false, items: [] };
     renderVMs();
     renderGWs();
+    renderWhitelist();
     renderStats();
     setMsg($('globalMsg'), '', '');
   } catch (e) {
@@ -349,6 +386,25 @@ function renderGWs() {
       </td>
     </tr>`;
   }).join('');
+}
+
+function renderWhitelist() {
+  const enabled = !!WL.enabled;
+  $('wlState').className = 'badge ' + (enabled ? 'badge-on' : 'badge-off');
+  $('wlState').innerHTML = `<span class="dot"></span>${enabled ? 'enabled' : 'disabled'}`;
+  $('wlToggle').textContent = enabled ? 'Disable' : 'Enable';
+  const items = WL.items || [];
+  const tbody = $('wlRows');
+  if (!items.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="muted" style="padding:1rem .75rem;">No whitelist entries.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = items.map(it => `<tr>
+    <td class="mono">${esc(it.id)}</td>
+    <td class="mono">${esc(it.cidr)}</td>
+    <td>${esc(it.description || '')}</td>
+    <td><div class="flex justify-end"><button class="btn btn-sm btn-danger" type="button" onclick="delWL(${Number(it.id)})">Delete</button></div></td>
+  </tr>`).join('');
 }
 
 window.editVM = (uid) => {
@@ -425,6 +481,33 @@ $('gwReset').onclick = () => {
   $('gwFormDesc').textContent = 'Register a new gateway.';
   $('gwSubmit').textContent = 'Save Gateway';
   setMsg($('gwMsg'), '');
+};
+
+$('wlToggle').onclick = async () => {
+  try {
+    await api('/api/whitelist/enabled', { method: 'PUT', body: JSON.stringify({ enabled: !WL.enabled }) });
+    setMsg($('wlMsg'), WL.enabled ? 'Whitelist disabled.' : 'Whitelist enabled.', 'ok');
+    refresh();
+  } catch (e) { setMsg($('wlMsg'), e.message, 'err'); }
+};
+
+$('wlForm').onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    await api('/api/whitelist', { method: 'POST', body: JSON.stringify({ cidr: $('wlCidr').value.trim(), description: $('wlDesc').value }) });
+    $('wlCidr').value = ''; $('wlDesc').value = '';
+    setMsg($('wlMsg'), 'Whitelist entry added.', 'ok');
+    refresh();
+  } catch (e) { setMsg($('wlMsg'), e.message, 'err'); }
+};
+
+window.delWL = async (id) => {
+  if (!confirm('Delete whitelist entry?')) return;
+  try {
+    await api('/api/whitelist/' + encodeURIComponent(id), { method: 'DELETE' });
+    setMsg($('wlMsg'), 'Whitelist entry deleted.', 'ok');
+    refresh();
+  } catch (e) { setMsg($('wlMsg'), e.message, 'err'); }
 };
 
 $('vmForm').onsubmit = async (e) => {

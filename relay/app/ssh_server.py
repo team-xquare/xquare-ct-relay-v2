@@ -376,6 +376,8 @@ class C2Session(asyncssh.SSHServerSession):
             self._write("\x1b[2J\x1b[H")
         elif cmd in ("whoami",):
             self._write(f"{self.config.c2_admin_user}\r\n")
+        elif cmd in ("wl", "whitelist"):
+            self._cmd_whitelist(args)
         elif cmd in ("exit", "quit", "q"):
             self._write("bye\r\n")
             return True
@@ -396,6 +398,7 @@ class C2Session(asyncssh.SSHServerSession):
             "  vm-disable <vm_uid>\r\n"
             "  gw-add <name> [token]\r\n"
             "  gw-rm <name>\r\n"
+            "  wl [on|off|list|add|rm] ...      IP whitelist\r\n"
             "  clear\r\n"
             "  exit\r\n\r\n"
         )
@@ -507,6 +510,49 @@ class C2Session(asyncssh.SSHServerSession):
         ok = self.db.remove_gateway(args[0])
         self._write("ok\r\n" if ok else "not found\r\n")
 
+    def _cmd_whitelist(self, args: list[str]) -> None:
+        if not args or args[0] in ("list", "ls"):
+            enabled = self.db.get_whitelist_enabled()
+            items = self.db.list_whitelist()
+            self._write(f"enabled={str(enabled).lower()} items={len(items)}\r\n")
+            for it in items:
+                desc = f"  {it.get('description','')}" if it.get("description") else ""
+                self._write(f"{it['id']}\t{it['cidr']}{desc}\r\n")
+            return
+        sub = args[0].lower()
+        if sub in ("on", "enable", "enabled"):
+            self.db.set_whitelist_enabled(True)
+            self._write("ok enabled=true\r\n")
+            return
+        if sub in ("off", "disable", "disabled"):
+            self.db.set_whitelist_enabled(False)
+            self._write("ok enabled=false\r\n")
+            return
+        if sub in ("add",):
+            if len(args) < 2:
+                self._write("usage: wl add <cidr-or-ip> [description...]\r\n")
+                return
+            cidr = args[1]
+            desc = " ".join(args[2:]) if len(args) > 2 else ""
+            try:
+                it = self.db.add_whitelist(cidr, desc)
+                self._write(f"added {it['id']} {it['cidr']}\r\n")
+            except Exception as exc:
+                self._write(f"error: {exc}\r\n")
+            return
+        if sub in ("rm", "del", "remove"):
+            if len(args) < 2:
+                self._write("usage: wl rm <id>\r\n")
+                return
+            try:
+                ok = self.db.remove_whitelist(int(args[1]))
+            except Exception:
+                self._write("invalid id\r\n")
+                return
+            self._write("ok\r\n" if ok else "not found\r\n")
+            return
+        self._write("usage: wl [on|off|list|add <cidr> [desc]|rm <id>]\r\n")
+
 
 class RelaySSHServer(asyncssh.SSHServer):
     def __init__(self, db: Database, registry: GatewayRegistry, config: Config):
@@ -518,11 +564,34 @@ class RelaySSHServer(asyncssh.SSHServer):
         self._target_user = ""
         self._password = ""
         self._is_admin = False
+        self._conn = None
+        self._blocked_by_whitelist = False
 
     def connection_made(self, conn):
         self._conn = conn
 
+    def _peer_ip(self) -> str:
+        try:
+            peer = self._conn.get_extra_info("peername") if getattr(self, "_conn", None) else None
+            if isinstance(peer, (tuple, list)) and peer:
+                return str(peer[0])
+        except Exception:
+            pass
+        return ""
+
+    def _ip_allowed(self) -> bool:
+        try:
+            return self.db.is_ip_whitelisted(self._peer_ip())
+        except Exception:
+            log.exception("whitelist check failed")
+            return False
+
     def begin_auth(self, username):
+        if not self._ip_allowed():
+            # Returning False-ish auth path by forcing failure in validate_password.
+            self._blocked_by_whitelist = True
+        else:
+            self._blocked_by_whitelist = False
         self._username = username or ""
         self._is_admin = parse_c2_username(self._username, self.config)
         if self._is_admin:
@@ -539,6 +608,8 @@ class RelaySSHServer(asyncssh.SSHServer):
         return True
 
     def validate_password(self, username, password):
+        if getattr(self, "_blocked_by_whitelist", False):
+            return False
         username = username or ""
         if parse_c2_username(username, self.config):
             expected = self.config.c2_admin_password

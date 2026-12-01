@@ -50,6 +50,16 @@ CREATE TABLE IF NOT EXISTS gateways (
     created_at TEXT NOT NULL,
     last_seen_at TEXT
 );
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ip_whitelist (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cidr TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -78,6 +88,80 @@ class Database:
     def init(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA)
+
+    # -- Settings ----------------------------------------------------------
+    def get_setting(self, key: str, default: str | None = None) -> str | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+
+    def get_whitelist_enabled(self) -> bool:
+        return self.get_setting("ip_whitelist_enabled", "0") == "1"
+
+    def set_whitelist_enabled(self, enabled: bool) -> bool:
+        self.set_setting("ip_whitelist_enabled", "1" if enabled else "0")
+        return self.get_whitelist_enabled()
+
+    # -- IP whitelist ------------------------------------------------------
+    def list_whitelist(self) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, cidr, description, created_at FROM ip_whitelist ORDER BY id DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_whitelist(self, cidr: str, description: str = "") -> dict:
+        cidr = str(cidr or "").strip()
+        if not cidr:
+            raise ValueError("cidr is required")
+        # Validate CIDR/IP
+        import ipaddress
+        ipaddress.ip_network(cidr, strict=False)
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT INTO ip_whitelist(cidr, description, created_at) VALUES (?, ?, ?)",
+                (cidr, description or "", _now()),
+            )
+            row = conn.execute(
+                "SELECT id, cidr, description, created_at FROM ip_whitelist WHERE cidr = ?",
+                (cidr,),
+            ).fetchone()
+        return dict(row)
+
+    def remove_whitelist(self, item_id: int) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM ip_whitelist WHERE id = ?", (int(item_id),))
+        return cur.rowcount > 0
+
+    def is_ip_whitelisted(self, ip: str) -> bool:
+        if not self.get_whitelist_enabled():
+            return True
+        ip = (ip or "").strip()
+        if not ip:
+            return False
+        import ipaddress
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return False
+        with self.connect() as conn:
+            rows = conn.execute("SELECT cidr FROM ip_whitelist").fetchall()
+        for r in rows:
+            try:
+                net = ipaddress.ip_network(r["cidr"], strict=False)
+            except ValueError:
+                continue
+            if addr in net:
+                return True
+        return False
 
     # -- VMs ---------------------------------------------------------------
     def list_vms(self) -> list[VM]:
